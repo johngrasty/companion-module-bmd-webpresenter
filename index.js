@@ -1,10 +1,15 @@
 // Blackmagic Design Streaming Encoders
 
+import { StringDecoder } from 'node:string_decoder'
 import { InstanceBase, InstanceStatus, Regex, runEntrypoint, TCPHelper } from '@companion-module/base'
 import { updateActions } from './actions.js'
 import { updateFeedbacks } from './feedback.js'
 import { updatePresets } from './presets.js'
 import { updateVariables } from './variables.js'
+
+const STATE_TIMEOUT = 8000
+const MIN_RETRY = 2000
+const MAX_RETRY = 30000
 
 class WebPresenter extends InstanceBase {
 	constructor(internal) {
@@ -17,7 +22,6 @@ class WebPresenter extends InstanceBase {
 	}
 
 	getConfigFields() {
-		console.log('config fields')
 		return [
 			{
 				type: 'static-text',
@@ -42,33 +46,26 @@ class WebPresenter extends InstanceBase {
 	}
 
 	async destroy() {
-		if (this.timer) {
-			clearInterval(this.timer)
-			delete this.timer
-		}
+		this.disconnect()
+	}
 
-		if (this.socket !== undefined) {
-			this.socket.destroy()
-		}
-
-		console.log('destroy', this.id)
+	disconnect() {
+		clearInterval(this.timer)
+		clearTimeout(this.watchdog)
+		clearTimeout(this.retryTimer)
+		this.retryTimer = undefined
+		const socket = this.socket
+		this.socket = undefined
+		socket?.destroy()
 	}
 
 	async init(config) {
-		console.log('init WebPresenter')
-
 		this.config = config
-		this.request_id = 0
-		this.stash = []
-		this.command = null
 		this.formats = []
 		this.quality = []
 		this.platforms = []
 		this.customPlatforms = []
-		this.timer = undefined
-		this.poll = false
-
-		console.log(this.config)
+		this.retryDelay = MIN_RETRY
 
 		this.updateActions()
 		this.updateVariables()
@@ -79,84 +76,71 @@ class WebPresenter extends InstanceBase {
 	}
 
 	initTCP() {
-		console.log('initTCP ' + this.config.host + ':' + this.config.port)
-
-		this.receiveBuffer = ''
-
-		if (this.socket !== undefined) {
-			this.socket.destroy()
-			delete this.socket
+		this.disconnect()
+		if (!this.config.host) {
+			this.updateStatus(InstanceStatus.BadConfig)
+			return
 		}
 
-		if (this.config.host) {
-			this.socket = new TCPHelper(this.config.host, this.config.port)
+		// Use one retry path for transport errors, failed writes and missing state replies.
+		this.updateStatus(InstanceStatus.Connecting)
+		const socket = new TCPHelper(this.config.host, this.config.port, { reconnect: false })
+		this.socket = socket
+		this.pendingStreamValues = {}
+		this.armWatchdog(socket)
 
-			this.socket.on('status_change', (status, message) => {
-				this.updateStatus(status, message)
-			})
+		socket.on('error', () => this.reconnect(socket))
+		socket.on('end', () => this.reconnect(socket))
+		socket.on('connect', () => {
+			if (socket !== this.socket) return
+			this.armWatchdog(socket)
+			clearInterval(this.timer)
+			this.timer = setInterval(() => {
+				if (socket === this.socket) this.sendCommand('STREAM STATE:\n\n')
+			}, 1000)
+		})
 
-			this.socket.on('error', (err) => {
-				console.log('Network error', err)
-				this.log('error', 'Network error: ' + err.message)
-				this.updateStatus(InstanceStatus.ConnectionFailure, err.message)
-				this.poll = false
-			})
-
-			this.socket.on('connect', () => {
-				console.log('Connected')
-				// poll every second
-				this.poll = true
-				this.timer = setInterval(this.dataPoller.bind(this), 1000)
-			})
-
-			// separate buffered stream into lines with responses
-			this.socket.on('data', (chunk) => {
-				var i = 0,
-					line = '',
-					offset = 0
-				this.receiveBuffer += chunk
-
-				while ((i = this.receiveBuffer.indexOf('\n', offset)) !== -1) {
-					line = this.receiveBuffer.substr(offset, i - offset)
-					offset = i + 1
-					if (line.toString() != 'ACK') {
-						this.socket.emit('receiveline', line.toString())
-						// console.log(line.toString())
-					}
+		// Keep both incomplete lines and incomplete blocks local to this connection.
+		const decoder = new StringDecoder()
+		let buffer = ''
+		let command
+		let fields = {}
+		socket.on('data', (chunk) => {
+			if (socket !== this.socket) return
+			const lines = (buffer + decoder.write(chunk)).split(/\r?\n/)
+			buffer = lines.pop()
+			for (const line of lines) {
+				const separator = line.indexOf(':')
+				if (line === '' && command) {
+					this.processDeviceInformation(command, fields)
+					command = undefined
+					fields = {}
+				} else if (separator > 0) {
+					const name = line.slice(0, separator).trim()
+					if (!command) command = name
+					else fields[name] = line.slice(separator + 1).trim()
 				}
+			}
+		})
+	}
 
-				this.receiveBuffer = this.receiveBuffer.substr(offset)
-			})
+	armWatchdog(socket) {
+		clearTimeout(this.watchdog)
+		this.watchdog = setTimeout(() => this.reconnect(socket), STATE_TIMEOUT)
+	}
 
-			this.socket.on('receiveline', (line) => {
-				if (this.command === null && line.match(/:/)) {
-					this.command = line
-				} else if (this.command !== null && line.length > 0) {
-					this.stash.push(line.trim())
-				} else if (line.length === 0 && this.command !== null) {
-					var cmd = this.command.trim().split(/:/)[0]
-					var obj = {}
-					this.stash.forEach(function (val) {
-						var info = val.split(/\s*:\s*/)
-						obj[info.shift()] = info.join(':')
-					})
-
-					this.processDeviceInformation(cmd, obj)
-
-					this.stash = []
-					this.command = null
-				} else if (line.length > 0) {
-					console.log('weird response from device: ' + line.toString() + ' ' + line.length)
-				}
-			})
-		}
+	reconnect(socket) {
+		if (socket !== this.socket) return
+		this.disconnect()
+		this.updateStatus(InstanceStatus.ConnectionFailure)
+		const retry = setTimeout(() => {
+			if (this.retryTimer === retry) this.initTCP()
+		}, this.retryDelay)
+		this.retryTimer = retry
+		this.retryDelay = Math.min(this.retryDelay * 2, MAX_RETRY)
 	}
 
 	processDeviceInformation(key, data) {
-		console.log('device information process key : ' + key)
-		console.log('device information process data:')
-		console.info(data)
-
 		if (key == 'IDENTITY') {
 			if (data['Label'] !== undefined) {
 				this.setVariableValues({ label: data['Label'] })
@@ -181,8 +165,6 @@ class WebPresenter extends InstanceBase {
 					this.formats.push({ id: m[i].trim(), label: m[i].trim() })
 				}
 
-				console.log('formats available from device:')
-				console.log(this.formats)
 				this.updateActions()
 			}
 
@@ -193,14 +175,13 @@ class WebPresenter extends InstanceBase {
 					this.quality.push({ id: q[i].trim(), label: q[i].trim() })
 				}
 
-				console.log('quality levels available from device:')
-				console.log(this.quality)
 				this.updateActions()
 			}
 
 			if (data['Available Default Platforms'] !== undefined) {
 				var p = data['Available Default Platforms'].split(',')
 				this.platforms = []
+				this.customPlatforms = []
 
 				for (var i = 0; i < p.length; i++) {
 					if (p[i].trim() == 'Custom URL H.264' || p[i].trim() == 'Custom URL H.265') {
@@ -210,8 +191,6 @@ class WebPresenter extends InstanceBase {
 					}
 				}
 
-				console.log('platforms available from device:')
-				console.log(this.platforms)
 				this.updateActions()
 			}
 
@@ -226,8 +205,6 @@ class WebPresenter extends InstanceBase {
 					this.platforms.push({ id: p[i].trim(), label: p[i].trim() })
 				}
 
-				console.log('platforms available from device:')
-				console.log(this.platforms)
 				this.updateActions()
 			}
 
@@ -261,36 +238,37 @@ class WebPresenter extends InstanceBase {
 		}
 
 		if (key == 'STREAM STATE') {
-			if (data['Status'] !== undefined) {
-				this.streaming = data['Status']
-				this.duration = data['Duration']
-				this.bitrate = data['Bitrate']
-				this.cache = data['Cache Used']
+			const values = this.pendingStreamValues ?? {}
+			if (data.Status) {
+				this.streaming = data.Status
+				values.stream_state = data.Status
+			}
+			if (data.Duration) {
+				values.stream_duration = data.Duration
+				values.stream_duration_HH = data.Duration.substring(3, 5)
+				values.stream_duration_MM = data.Duration.substring(6, 8)
+				values.stream_duration_SS = data.Duration.substring(9, 11)
+			}
+			if (data.Bitrate) values.stream_bitrate = data.Bitrate
+			if (data['Cache Used']) values.cache = data['Cache Used']
 
-				this.setVariableValues({
-					stream_state: this.streaming,
-					stream_duration: this.duration,
-					stream_duration_HH: this.duration.substring(3, 5),
-					stream_duration_MM: this.duration.substring(6, 8),
-					stream_duration_SS: this.duration.substring(9, 11),
-					stream_bitrate: this.bitrate,
-					cache: this.cache,
-				})
-
-				this.checkFeedbacks('streaming_state')
+			// Hold metrics until this connection supplies a status to replace the remembered state.
+			if (this.pendingStreamValues && !data.Status) return
+			if (Object.keys(values).length > 0) {
+				this.setVariableValues(values)
+				if (this.pendingStreamValues) {
+					this.pendingStreamValues = undefined
+					this.updateStatus(InstanceStatus.Ok)
+				}
+				this.retryDelay = MIN_RETRY
+				this.armWatchdog(this.socket)
+				if (data.Status) this.checkFeedbacks('streaming_state')
 			}
 		}
 	}
 
 	async configUpdated(config) {
-		console.log('configUpdated')
-
-		let resetConnection = false
-
-		if (this.config.host != config.host) {
-			resetConnection = true
-		}
-
+		const resetConnection = this.config.host !== config.host || this.config.port !== config.port
 		this.config = config
 
 		this.updateActions()
@@ -298,27 +276,19 @@ class WebPresenter extends InstanceBase {
 		this.updateFeedbacks()
 		this.updatePresets()
 
-		if (resetConnection === true || this.socket === undefined) {
+		if (resetConnection) {
+			this.retryDelay = MIN_RETRY
 			this.initTCP()
 		}
 	}
 
-	sendCommand(cmd) {
-		this.log('debug', 'sending: ' + cmd)
-		if (cmd !== undefined) {
-			if (this.socket !== undefined) {
-				this.socket.send(cmd)
-			} else {
-				this.log('warn', 'Socket not connected')
-			}
-		}
-	}
-
-	dataPoller() {
-		if (this.socket !== undefined && this.poll) {
-			this.socket.send('STREAM STATE:\n\n')
-		} else {
-			this.log('debug', 'dataPoller - Socket not connected')
+	async sendCommand(cmd) {
+		const socket = this.socket
+		if (!socket?.isConnected || cmd === undefined) return
+		try {
+			if (!(await socket.send(cmd))) this.reconnect(socket)
+		} catch {
+			this.reconnect(socket)
 		}
 	}
 }

@@ -1,10 +1,10 @@
 {
 	"name": "bmd-webpresenter",
-	"version": "2.1.5",
+	"version": "2.1.6-crbc.1",
 	"main": "index.js",
 	"type": "module",
 	"scripts": {
-		"test": "echo \"Error: no test specified\" && exit 1"
+		"test": "node --experimental-test-module-mocks --test"
 	},
 	"repository": {
 		"type": "git",
